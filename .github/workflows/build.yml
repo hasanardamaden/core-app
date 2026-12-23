@@ -24,7 +24,7 @@ jobs:
       - name: Build
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleRelease
+          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleRelease
           cp app/build/outputs/apk/release/app-release.apk CaptureCore.apk
 
       - name: Keep the APK with this run
@@ -34,6 +34,7 @@ jobs:
           path: CaptureCore.apk
 
       - name: Publish as a download on the Releases page (always the same link)
+        if: github.ref != 'refs/heads/boox-improvements'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest

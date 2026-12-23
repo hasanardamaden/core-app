@@ -81,9 +81,9 @@ class CaptureService : Service() {
     private lateinit var cap: Handler
     private lateinit var wm: WindowManager
 
-    private var projection: MediaProjection? = null
+    @Volatile private var projection: MediaProjection? = null
     @Volatile private var mirror: VirtualDisplay? = null
-    private var reader: ImageReader? = null
+    @Volatile private var reader: ImageReader? = null
 
     private val lock = Any()
     private var latest: Image? = null
@@ -91,6 +91,7 @@ class CaptureService : Service() {
 
     /** Apps waiting for "Start now?" to be answered. */
     private val waiters = ArrayList<Pair<Messenger, Int>>()
+    private val expireWaiters = Runnable { answerWaiters(false) }
 
     private val messenger = Messenger(Handler(Looper.getMainLooper(), Handler.Callback { handle(it); true }))
 
@@ -107,11 +108,16 @@ class CaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                goForeground()
-                val code = intent.getIntExtra(EXTRA_CODE, Activity.RESULT_CANCELED)
-                @Suppress("DEPRECATION")
-                val data: Intent? = intent.getParcelableExtra(EXTRA_DATA)
-                val ok = start(code, data)
+                if (mirror != null) return START_NOT_STICKY
+                val ok = try {
+                    goForeground()
+                    val code = intent.getIntExtra(EXTRA_CODE, Activity.RESULT_CANCELED)
+                    @Suppress("DEPRECATION")
+                    val data: Intent? = intent.getParcelableExtra(EXTRA_DATA)
+                    start(code, data)
+                } catch (_: Throwable) {
+                    false
+                }
                 answerWaiters(ok)
                 if (!ok) stopCapture()
             }
@@ -151,13 +157,17 @@ class CaptureService : Service() {
             }
             MSG_WAIT_READY -> {
                 if (mirror != null) send(reply, MSG_READY, id, Bundle().apply { putBoolean("ok", true) })
-                else waiters += reply to id
+                else {
+                    if (waiters.isEmpty()) main.postDelayed(expireWaiters, 120_000)
+                    waiters += reply to id
+                }
             }
         }
     }
 
     private fun allowed(uid: Int): Boolean {
-        if (uid < 0 || uid == Process.myUid()) return true
+        if (uid < 0) return false
+        if (uid == Process.myUid()) return true
         val pkgs = try { packageManager.getPackagesForUid(uid) } catch (_: Throwable) { null } ?: return false
         return pkgs.any { it in CLIENTS }
     }
@@ -170,30 +180,33 @@ class CaptureService : Service() {
     }
 
     private fun answerWaiters(ok: Boolean) {
+        main.removeCallbacks(expireWaiters)
         val list = ArrayList(waiters)
         waiters.clear()
         for ((m, id) in list) send(m, MSG_READY, id, Bundle().apply { putBoolean("ok", ok) })
     }
 
     private fun capture(reply: Messenger, id: Int, delay: Long, since: Long) {
-        if (mirror == null) {
+        val session = projection
+        if (session == null || mirror == null) {
             send(reply, MSG_RESULT, id, Bundle().apply { putBoolean("ok", false); putString("error", "consent") })
             return
         }
-        cap.postDelayed({ grab(reply, id, since, 0) }, delay.coerceIn(0L, 5000L))
+        cap.postDelayed({ grab(reply, id, session, since, 0) }, delay.coerceIn(0L, 5000L))
     }
 
-    /** On the capture thread. Waits (up to 2 s) for a frame newer than [since], else takes the newest. */
-    private fun grab(reply: Messenger, id: Int, since: Long, attempt: Int) {
-        if (since > 0 && latestAt <= since && attempt < 8 && mirror != null) {
-            cap.postDelayed({ grab(reply, id, since, attempt + 1) }, 250)
+    /** Never return an earlier screen, even if BOOX takes a long time to redraw or capture restarts. */
+    private fun grab(reply: Messenger, id: Int, session: MediaProjection, since: Long, attempt: Int) {
+        val active = projection === session && mirror != null
+        if (active && (latestAt == 0L || latestAt <= since) && attempt < 8) {
+            cap.postDelayed({ grab(reply, id, session, since, attempt + 1) }, 250)
             return
         }
         var w = 0
         var h = 0
-        val mem: SharedMemory? = synchronized(lock) {
+        val mem = synchronized(lock) {
             val img = latest
-            if (img == null) null else try {
+            if (projection !== session || img == null || latestAt <= since) null else try {
                 w = img.width
                 h = img.height
                 pixels(img)
@@ -223,20 +236,23 @@ class CaptureService : Service() {
         val w = img.width
         val h = img.height
         val plane = img.planes[0]
-        val src = plane.buffer
-        val rowStride = plane.rowStride
-        val rowBytes = w * 4
-        val mem = SharedMemory.create("screen", rowBytes * h)
-        val dst = mem.mapReadWrite()
-        val row = ByteArray(rowBytes)
-        for (y in 0 until h) {
-            src.position(y * rowStride)
-            src.get(row, 0, rowBytes)
-            dst.put(row)
+        require(plane.pixelStride == 4)
+        val bytes = w.toLong() * h * 4
+        require(bytes in 1L..Int.MAX_VALUE.toLong())
+        val mem = SharedMemory.create("screen", bytes.toInt())
+        try {
+            val dst = mem.mapReadWrite()
+            try {
+                copyRows(plane.buffer, dst, w * 4, h, plane.rowStride)
+            } finally {
+                SharedMemory.unmap(dst)
+            }
+            check(mem.setProtect(OsConstants.PROT_READ))
+            return mem
+        } catch (t: Throwable) {
+            mem.close()
+            throw t
         }
-        SharedMemory.unmap(dst)
-        try { mem.setProtect(OsConstants.PROT_READ) } catch (_: Throwable) {}
-        return mem
     }
 
     // ---------- screen capture ----------
@@ -273,6 +289,10 @@ class CaptureService : Service() {
         } ?: return false
         projection = p
         p.registerCallback(object : MediaProjection.Callback() {
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                if (projection === p) resize(width, height, screen().third)
+            }
+
             override fun onStop() {
                 // Stopped by Android (or another app started capturing): next screenshot asks again.
                 main.post { if (projection === p) stopCapture() }
@@ -281,15 +301,10 @@ class CaptureService : Service() {
         val (w, h, dpi) = screen()
         val r = newReader(w, h)
         reader = r
-        return try {
-            mirror = p.createVirtualDisplay(
-                "capturecore", w, h, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, cap,
-            )
-            true
-        } catch (_: Throwable) {
-            endCapture()
-            false
-        }
+        mirror = p.createVirtualDisplay(
+            "capturecore", w, h, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, cap,
+        )
+        return mirror != null
     }
 
     private fun screen(): Triple<Int, Int, Int> {
@@ -318,23 +333,28 @@ class CaptureService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // Screen turned: resize the mirror.
+        val (w, h, dpi) = screen()
+        resize(w, h, dpi)
+    }
+
+    private fun resize(w: Int, h: Int, dpi: Int) {
         val d = mirror ?: return
         val old = reader ?: return
-        val (w, h, dpi) = screen()
-        if (w == old.width && h == old.height) return
-        val r = newReader(w, h)
-        synchronized(lock) {
-            latest?.close()
-            latest = null
-            reader = r
-        }
+        if (w <= 0 || h <= 0 || (w == old.width && h == old.height)) return
         try {
+            val r = newReader(w, h)
+            synchronized(lock) {
+                reader = r
+                latest?.close()
+                latest = null
+                latestAt = 0L
+            }
             d.resize(w, h, dpi)
             d.surface = r.surface
-            old.close()
         } catch (_: Throwable) {
             stopCapture()
+        } finally {
+            try { old.close() } catch (_: Throwable) {}
         }
     }
 
@@ -346,6 +366,7 @@ class CaptureService : Service() {
         synchronized(lock) {
             try { latest?.close() } catch (_: Throwable) {}
             latest = null
+            latestAt = 0L
             try { reader?.close() } catch (_: Throwable) {}
             reader = null
         }

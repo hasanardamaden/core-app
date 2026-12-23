@@ -11,6 +11,8 @@ capture as before.
 Nothing is recorded or saved: only the newest screen frame is kept in memory, and a copy goes to
 the app that asked (in shared memory). Only Snap Note and Float AI are allowed to ask.
 
+The `boox-improvements` branch keeps test APKs in GitHub Actions under **Artifacts**. It does not replace the public release. Rotation reuses the current capture session. If the display has not produced a fresh frame within two seconds of a request that needs one, the caller gets `noframe` instead of an earlier screen.
+
 ## Install
 
 Download **CaptureCore.apk** from the [latest release](https://github.com/hasanardamaden/core-app/releases/download/latest/CaptureCore.apk)

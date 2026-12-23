@@ -21,6 +21,8 @@ class ConsentActivity : Activity() {
             close()
             return
         }
+        // Android delivers the pending activity result to the replacement activity after rotation.
+        if (savedInstanceState != null) return
         val mpm = getSystemService(MediaProjectionManager::class.java)
         val ask = try {
             if (Build.VERSION.SDK_INT >= 34) {
@@ -79,7 +81,7 @@ class ConsentActivity : Activity() {
 
     override fun onDestroy() {
         // Closed without an answer.
-        if (!answered) {
+        if (!answered && !isChangingConfigurations) {
             answered = true
             try {
                 startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_DENIED))
