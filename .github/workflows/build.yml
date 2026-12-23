@@ -1,45 +1,26 @@
-name: Build APK
-
+name: Publish verified APK
 on:
   push:
-    branches: ["**"]
-  workflow_dispatch:
-
+    branches: [publish-capturecore-2]
 permissions:
+  actions: read
   contents: write
-
 jobs:
-  build:
+  publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-java@v5
+      - uses: actions/download-artifact@v4
         with:
-          distribution: temurin
-          java-version: "17"
-
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: Build
+          name: CaptureCore-build-2
+          run-id: 51449525614
+          github-token: ${{ github.token }}
+      - name: Verify and publish the tested build
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk CaptureCore.apk
-
-      - name: Keep the APK with this run
-        uses: actions/upload-artifact@v4
-        with:
-          name: CaptureCore-build-${{ github.run_number }}
-          path: CaptureCore.apk
-
-      - name: Publish as a download on the Releases page (always the same link)
-        if: github.ref != 'refs/heads/boox-improvements'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          target_commitish: ${{ github.sha }}
-          name: Capture Core (latest build)
-          body: Download CaptureCore.apk below and open it on your BOOX to install or update. The app shows its build number (this is build ${{ github.run_number }}).
-          files: CaptureCore.apk
-          make_latest: true
+          echo '5f88741e7a64c288e1e64db0b0bd052379e51ec886f597daff87b5f59e0eb7a5  CaptureCore.apk' | sha256sum --check
+          gh release create capturecore-2 'CaptureCore.apk' --repo hasanardamaden/core-app --target b7a2b0104794651670a6dff55957fc3d9bf79956 --title 'Capture Core build 2' --notes 'Improved BOOX rotation handling, screenshot freshness checks and memory management.' --latest
+      - name: Verify anonymous APK download
+        run: |
+          curl --retry 5 --retry-all-errors -fsSL 'https://github.com/hasanardamaden/core-app/releases/download/capturecore-2/CaptureCore.apk' -o downloaded.apk
+          echo '5f88741e7a64c288e1e64db0b0bd052379e51ec886f597daff87b5f59e0eb7a5  downloaded.apk' | sha256sum --check
